@@ -102,6 +102,8 @@ let state = {
   online: true,
   robotConnected: false,
   armed: false,
+  roaming: false,
+  roamPausedForRequest: false,
   navState: 'IDLE',
   navDetail: '',
   battery: 88,
@@ -204,6 +206,8 @@ function enqueueRobotCommand(cmd) {
     pendingCommands = pendingCommands.filter(
       (c) => c.type !== 'goal' && c.type !== 'return_to_base' && c.type !== 'cancel'
     );
+  } else if (full.type === 'roam') {
+    pendingCommands = pendingCommands.filter((c) => c.type !== 'roam');
   }
   pendingCommands.push(full);
   return full;
@@ -358,6 +362,82 @@ function pathLength(pts) {
   return total;
 }
 
+function pickDemoRoamGoal() {
+  const ox = Array.isArray(savedMap.origin) ? Number(savedMap.origin[0]) || 0 : 0;
+  const oy = Array.isArray(savedMap.origin) ? Number(savedMap.origin[1]) || 0 : 0;
+  const minR = 1.0;
+  const maxR = 2.8;
+
+  for (let attempt = 0; attempt < 36; attempt++) {
+    const angle = Math.random() * Math.PI * 2;
+    const dist = minR + Math.random() * (maxR - minR);
+    const cand = clampToMap(state.pose.x + Math.cos(angle) * dist, state.pose.y + Math.sin(angle) * dist);
+    if (Math.hypot(cand.x - state.pose.x, cand.y - state.pose.y) < 0.75) continue;
+    if (isBlocked(cand.x, cand.y)) continue;
+    const path = computePath(state.pose, cand);
+    const len = pathLength(path);
+    if (path.length >= 2 && len <= dist * 2.0 + 1.0) {
+      // Check intermediate points are not blocked
+      let free = true;
+      for (let i = 1; i < path.length - 1; i++) {
+        if (isBlocked(path[i].x, path[i].y)) {
+          free = false;
+          break;
+        }
+      }
+      if (free) {
+        return {
+          x: cand.x,
+          y: cand.y,
+          yaw: Number(Math.atan2(cand.y - state.pose.y, cand.x - state.pose.x).toFixed(3)),
+          path,
+          len,
+        };
+      }
+    }
+  }
+  // Fallback: stay within bounds near center
+  const fallback = clampToMap(ox + savedMap.widthMeters * 0.5, oy + savedMap.heightMeters * 0.5);
+  const path = computePath(state.pose, fallback);
+  return {
+    x: fallback.x,
+    y: fallback.y,
+    yaw: 0,
+    path,
+    len: pathLength(path),
+  };
+}
+
+let nextDemoRoamAtMs = 0;
+
+function startNextDemoRoamGoal() {
+  const pick = pickDemoRoamGoal();
+  const now = new Date().toISOString();
+  totalGoalDistance = pick.len;
+  pathIndex = 1;
+  state.activeGoal = {
+    id: `roam-${Date.now()}`,
+    x: pick.x,
+    y: pick.y,
+    yaw: pick.yaw,
+    label: 'Roaming Nearby',
+    sourceDevice: 'Kenny Roam',
+    createdAt: now,
+    syncedBackAt: now,
+    status: 'navigating',
+    distanceMeters: Number(pick.len.toFixed(2)),
+    isRoam: true,
+  };
+  state.plannedPath = pick.path;
+  state.status = 'navigating';
+  state.navState = 'ROAMING';
+  state.navDetail = `Roaming to nearby spot (${pick.x.toFixed(1)}m, ${pick.y.toFixed(1)}m)`;
+  state.progress = 0;
+  state.remainingMeters = Number(pick.len.toFixed(2));
+  state.lastUpdatedAt = now;
+  broadcast('state', currentStatePayload());
+}
+
 // ============================================================================
 // Server-Sent Events (SSE) for Real-Time Sync to App Devices
 // ============================================================================
@@ -384,6 +464,12 @@ setInterval(() => {
   if (!ALLOW_SIMULATION || isRobotConnected()) {
     return;
   }
+  if (state.roaming && !state.roamPausedForRequest && state.status !== 'navigating') {
+    if (Date.now() >= nextDemoRoamAtMs) {
+      startNextDemoRoamGoal();
+    }
+    return;
+  }
   if (state.status !== 'navigating' || !state.activeGoal || state.plannedPath.length < 2) {
     return;
   }
@@ -402,12 +488,24 @@ setInterval(() => {
     pathIndex++;
 
     if (pathIndex >= state.plannedPath.length) {
+      const wasRoamGoal = Boolean(state.activeGoal.isRoam);
       state.pose.yaw = state.activeGoal.yaw;
       state.status = 'reached';
       state.activeGoal.status = 'reached';
       state.progress = 1;
       state.remainingMeters = 0;
       state.lastUpdatedAt = new Date().toISOString();
+      if (wasRoamGoal && state.roaming && !state.roamPausedForRequest) {
+        state.navState = 'ROAM_WAIT';
+        state.navDetail = 'Picking next nearby roam spot…';
+        nextDemoRoamAtMs = Date.now() + 1200;
+        broadcast('state', currentStatePayload());
+        return;
+      }
+      if (state.roaming && state.roamPausedForRequest) {
+        state.navState = 'WAITING_GESTURE';
+        state.navDetail = 'Arrived — waiting for OK or Like gesture to resume roaming';
+      }
       addLog(
         'robot',
         'Kenny reached set goal (demo)',
@@ -576,6 +674,9 @@ app.post('/api/goal', (req, res) => {
   state.status = 'navigating';
   state.progress = 0;
   state.remainingMeters = Number(totalGoalDistance.toFixed(2));
+  if (state.roaming) {
+    state.roamPausedForRequest = true;
+  }
   state.navDetail = realRobot ? `Dispatching "${label}" to Kenny Pi5…` : `Navigating to "${label}"`;
   state.lastUpdatedAt = now;
 
@@ -619,6 +720,8 @@ app.delete('/api/goal', (_req, res) => {
   if (state.activeGoal) {
     state.activeGoal.status = 'canceled';
   }
+  state.roaming = false;
+  state.roamPausedForRequest = false;
   state.status = 'canceled';
   state.plannedPath = [];
   state.remainingMeters = 0;
@@ -633,6 +736,47 @@ app.delete('/api/goal', (_req, res) => {
   const snap = currentStatePayload();
   broadcast('state', snap);
   res.json({ ok: true, state: snap });
+});
+
+app.post('/api/roam', (req, res) => {
+  const enabled = Boolean(req.body?.enabled);
+  const now = new Date().toISOString();
+  const realRobot = isRobotConnected();
+
+  state.roaming = enabled;
+  state.roamPausedForRequest = false;
+  state.lastUpdatedAt = now;
+
+  if (enabled) {
+    state.navState = 'ROAMING';
+    state.navDetail = realRobot
+      ? 'Starting roaming mode on Kenny Pi5…'
+      : 'Roaming mode active — picking nearby free path';
+    if (realRobot) {
+      enqueueRobotCommand({ type: 'roam', enabled: true });
+    } else if (ALLOW_SIMULATION) {
+      nextDemoRoamAtMs = Date.now();
+      startNextDemoRoamGoal();
+    }
+    addLog('outbound', 'Roaming mode enabled', 'Kenny will roam nearby free paths and prioritize requests', 'ok');
+  } else {
+    if (state.activeGoal?.isRoam) {
+      state.activeGoal.status = 'canceled';
+      state.status = 'idle';
+      state.plannedPath = [];
+      state.remainingMeters = 0;
+    }
+    state.navState = 'IDLE';
+    state.navDetail = 'Roaming mode stopped';
+    if (realRobot) {
+      enqueueRobotCommand({ type: 'roam', enabled: false });
+    }
+    addLog('outbound', 'Roaming mode disabled', 'Kenny stopped roaming', 'info');
+  }
+
+  const snap = currentStatePayload();
+  broadcast('state', snap);
+  return res.json({ ok: true, roaming: state.roaming, state: snap, dispatchedToRobot: realRobot });
 });
 
 app.post('/api/dock', (req, res) => {
@@ -816,8 +960,28 @@ app.post('/api/robot/state', (req, res) => {
   if (body.robotName) state.robotName = String(body.robotName);
   if (typeof body.battery === 'number') state.battery = Math.max(0, Math.min(100, Math.round(body.battery)));
   if (typeof body.armed === 'boolean') state.armed = body.armed;
+  if (typeof body.roaming === 'boolean') state.roaming = body.roaming;
+  if (typeof body.roamPausedForRequest === 'boolean') {
+    state.roamPausedForRequest = body.roamPausedForRequest;
+  }
   if (typeof body.navState === 'string') state.navState = body.navState;
   if (typeof body.navDetail === 'string') state.navDetail = body.navDetail;
+
+  if (body.roamGoal && typeof body.roamGoal.x === 'number' && typeof body.roamGoal.y === 'number') {
+    const nowIso = new Date().toISOString();
+    state.activeGoal = {
+      id: `roam-pi5-${body.roamGoal.x.toFixed(2)}-${body.roamGoal.y.toFixed(2)}`,
+      x: Number(body.roamGoal.x.toFixed(3)),
+      y: Number(body.roamGoal.y.toFixed(3)),
+      yaw: Number((body.roamGoal.yaw || 0).toFixed(3)),
+      label: 'Roaming Nearby',
+      sourceDevice: 'Kenny Roam',
+      createdAt: state.activeGoal?.isRoam ? state.activeGoal.createdAt : nowIso,
+      syncedBackAt: nowIso,
+      status: body.status === 'navigating' ? 'navigating' : 'reached',
+      isRoam: true,
+    };
+  }
 
   if (body.pose && typeof body.pose.x === 'number' && typeof body.pose.y === 'number') {
     state.pose = {
@@ -861,7 +1025,7 @@ app.post('/api/robot/state', (req, res) => {
     addLog('robot', 'Kenny Pi5 online', 'Live telemetry & goal relay connected', 'ok');
   }
 
-  if (prevStatus === 'navigating' && state.status === 'reached' && state.activeGoal) {
+  if (prevStatus === 'navigating' && state.status === 'reached' && state.activeGoal && !state.activeGoal.isRoam) {
     addLog(
       'robot',
       'Kenny reached set goal',
@@ -917,9 +1081,21 @@ app.post('/api/robot/commands/:id/ack', (req, res) => {
           'ok'
         );
       } else if (cmd.type === 'cancel') {
+        state.roaming = false;
+        state.roamPausedForRequest = false;
         state.status = 'canceled';
         state.navDetail = message || 'Stopped on Pi5';
         addLog('robot', 'Kenny halted', message || 'Drive bridge disarmed', 'warn');
+      } else if (cmd.type === 'roam') {
+        state.roaming = Boolean(cmd.enabled);
+        state.roamPausedForRequest = false;
+        state.navDetail = message || (cmd.enabled ? 'Roaming mode active on Pi5' : 'Roaming mode stopped on Pi5');
+        addLog(
+          'robot',
+          cmd.enabled ? 'Kenny roaming started' : 'Kenny roaming stopped',
+          state.navDetail,
+          'ok'
+        );
       }
     } else {
       state.status = 'canceled';
@@ -978,6 +1154,7 @@ app.get('/', (_req, res) => {
       map: '/api/map',
       state: '/api/state',
       goal: '/api/goal',
+      roam: '/api/roam',
       events: '/api/events',
       robotMap: '/api/robot/map',
       robotState: '/api/robot/state',
