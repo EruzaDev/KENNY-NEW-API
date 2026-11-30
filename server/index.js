@@ -83,6 +83,7 @@ let savedMap = {
 // ============================================================================
 let robotLastSeenMs = 0;
 let pendingCommands = [];
+let customDock = null;
 
 function isRobotConnected() {
   return robotLastSeenMs > 0 && Date.now() - robotLastSeenMs <= ROBOT_ONLINE_TTL_MS;
@@ -129,7 +130,11 @@ function persistAutosavedMap() {
     const tmp = `${MAP_CACHE_FILE}.tmp`;
     fs.writeFileSync(
       tmp,
-      JSON.stringify({ savedMap, waypoints: state.waypoints, savedAt: new Date().toISOString() }, null, 2)
+      JSON.stringify(
+        { savedMap, waypoints: state.waypoints, customDock, savedAt: new Date().toISOString() },
+        null,
+        2
+      )
     );
     fs.renameSync(tmp, MAP_CACHE_FILE);
   } catch (err) {
@@ -143,6 +148,9 @@ function loadAutosavedMap() {
     const raw = JSON.parse(fs.readFileSync(MAP_CACHE_FILE, 'utf8'));
     if (raw?.savedMap && typeof raw.savedMap.widthMeters === 'number') {
       savedMap = raw.savedMap;
+      if (raw.customDock && typeof raw.customDock.x === 'number' && typeof raw.customDock.y === 'number') {
+        customDock = raw.customDock;
+      }
       if (Array.isArray(raw.waypoints) && raw.waypoints.length > 0) {
         state.waypoints = raw.waypoints;
       }
@@ -511,10 +519,11 @@ app.post('/api/goal', (req, res) => {
     return res.status(400).json({ error: 'x and y coordinates are required' });
   }
 
+  const dockTarget = customDock || { x: 0, y: 0, yaw: 0 };
   const clamped = returnToBase && savedMap.coordinateFrame === 'ros'
-    ? { x: 0, y: 0 }
+    ? { x: dockTarget.x, y: dockTarget.y }
     : clampToMap(x, y);
-  const clampedYaw = Number(Number(yaw || 0).toFixed(3));
+  const clampedYaw = Number(Number((returnToBase && customDock ? customDock.yaw : yaw) || 0).toFixed(3));
   const now = new Date().toISOString();
   const realRobot = isRobotConnected();
 
@@ -599,6 +608,31 @@ app.delete('/api/goal', (_req, res) => {
   res.json({ ok: true, state: snap });
 });
 
+app.post('/api/dock', (req, res) => {
+  const { x, y, yaw = 0, name = 'Base Dock' } = req.body || {};
+  if (typeof x !== 'number' || typeof y !== 'number') {
+    return res.status(400).json({ error: 'x and y coordinates are required' });
+  }
+  const clamped = clampToMap(x, y);
+  const dockWp = {
+    id: 'wp-dock',
+    name: String(name || 'Base Dock').trim().slice(0, 32),
+    x: clamped.x,
+    y: clamped.y,
+    yaw: Number(Number(yaw || 0).toFixed(3)),
+    category: 'dock',
+  };
+  customDock = { x: dockWp.x, y: dockWp.y, yaw: dockWp.yaw };
+  const others = state.waypoints.filter((w) => w.category !== 'dock' && w.id !== 'wp-dock');
+  state.waypoints = [dockWp, ...others];
+  state.lastUpdatedAt = new Date().toISOString();
+  addLog('outbound', 'Base Dock updated', `Set Base to (${dockWp.x.toFixed(2)}m, ${dockWp.y.toFixed(2)}m)`, 'ok');
+  persistAutosavedMap();
+  const snap = currentStatePayload();
+  broadcast('state', snap);
+  return res.json({ ok: true, dock: dockWp, state: snap });
+});
+
 app.post('/api/waypoints', (req, res) => {
   const { name, x, y, yaw = 0 } = req.body || {};
   if (!name || typeof x !== 'number' || typeof y !== 'number') {
@@ -671,10 +705,15 @@ app.post('/api/robot/map', (req, res) => {
       yaw: 0,
       category: 'room',
     }));
-    state.waypoints = [
-      { id: 'wp-dock', name: 'Base Dock', x: 0, y: 0, yaw: 0, category: 'dock' },
-      ...roomWaypoints,
-    ];
+    const dockWp = {
+      id: 'wp-dock',
+      name: 'Base Dock',
+      x: customDock ? customDock.x : 0,
+      y: customDock ? customDock.y : 0,
+      yaw: customDock ? customDock.yaw : 0,
+      category: 'dock',
+    };
+    state.waypoints = [dockWp, ...roomWaypoints];
   }
 
   state.lastUpdatedAt = savedMap.updatedAt;
