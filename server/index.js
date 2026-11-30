@@ -106,6 +106,10 @@ let state = {
   roamPausedForRequest: false,
   navState: 'IDLE',
   navDetail: '',
+  missingSensors: [],
+  sensorHealth: {},
+  hardwareFault: null,
+  hardwareRecovery: null,
   battery: 88,
   status: 'idle',
   pose: { x: 1.6, y: 7.8, yaw: 0 },
@@ -208,6 +212,8 @@ function enqueueRobotCommand(cmd) {
     );
   } else if (full.type === 'roam') {
     pendingCommands = pendingCommands.filter((c) => c.type !== 'roam');
+  } else if (full.type === 'find_hardware') {
+    pendingCommands = pendingCommands.filter((c) => c.type !== 'find_hardware');
   }
   pendingCommands.push(full);
   return full;
@@ -779,6 +785,48 @@ app.post('/api/roam', (req, res) => {
   return res.json({ ok: true, roaming: state.roaming, state: snap, dispatchedToRobot: realRobot });
 });
 
+app.post('/api/hardware/find', (req, res) => {
+  const body = req.body || {};
+  const missing = Array.isArray(body.missing)
+    ? body.missing.map((s) => String(s).trim()).filter(Boolean)
+    : Array.isArray(state.missingSensors)
+      ? state.missingSensors
+      : [];
+  const codes = Array.isArray(body.codes)
+    ? body.codes.map((s) => String(s).trim().toUpperCase()).filter(Boolean)
+    : [];
+  const now = new Date().toISOString();
+  const realRobot = isRobotConnected();
+  const label = codes.length > 0 ? codes.join(', ') : missing.length > 0 ? missing.join(', ') : 'Hardware';
+
+  enqueueRobotCommand({
+    type: 'find_hardware',
+    missing,
+    codes,
+  });
+
+  state.hardwareRecovery = {
+    status: 'searching',
+    target: missing,
+    codes,
+    message: realRobot
+      ? `Finding missing ${label} on Kenny Pi5…`
+      : `Queued find request for ${label} (waiting for Pi5)…`,
+    updatedAt: now,
+  };
+  state.lastUpdatedAt = now;
+
+  addLog('outbound', `Find missing ${label}`, state.hardwareRecovery.message, 'info');
+  const snap = currentStatePayload();
+  broadcast('state', snap);
+  return res.json({
+    ok: true,
+    dispatchedToRobot: realRobot,
+    recovery: state.hardwareRecovery,
+    state: snap,
+  });
+});
+
 app.post('/api/dock', (req, res) => {
   const { x, y, yaw = 0, name = 'Base Dock' } = req.body || {};
   if (typeof x !== 'number' || typeof y !== 'number') {
@@ -966,6 +1014,39 @@ app.post('/api/robot/state', (req, res) => {
   }
   if (typeof body.navState === 'string') state.navState = body.navState;
   if (typeof body.navDetail === 'string') state.navDetail = body.navDetail;
+  if (Array.isArray(body.missingSensors)) {
+    state.missingSensors = body.missingSensors.map((s) => String(s).trim()).filter(Boolean);
+    if (
+      state.missingSensors.length === 0 &&
+      state.hardwareRecovery &&
+      state.hardwareRecovery.status !== 'idle' &&
+      !body.hardwareRecovery
+    ) {
+      state.hardwareRecovery = {
+        ...state.hardwareRecovery,
+        status: 'fixed',
+        message: 'All sensors & controllers online',
+        updatedAt: new Date().toISOString(),
+      };
+    }
+  }
+  if (body.sensorHealth && typeof body.sensorHealth === 'object' && !Array.isArray(body.sensorHealth)) {
+    state.sensorHealth = body.sensorHealth;
+  }
+  if (typeof body.hardwareFault === 'string' || body.hardwareFault === null) {
+    state.hardwareFault = body.hardwareFault;
+  }
+  if (body.hardwareRecovery && typeof body.hardwareRecovery === 'object' && !Array.isArray(body.hardwareRecovery)) {
+    state.hardwareRecovery = {
+      status: String(body.hardwareRecovery.status || 'idle'),
+      target: Array.isArray(body.hardwareRecovery.target) ? body.hardwareRecovery.target : [],
+      codes: Array.isArray(body.hardwareRecovery.codes) ? body.hardwareRecovery.codes : [],
+      message: String(body.hardwareRecovery.message || ''),
+      updatedAt: String(body.hardwareRecovery.updatedAt || new Date().toISOString()),
+    };
+  } else if (body.hardwareRecovery === null) {
+    state.hardwareRecovery = null;
+  }
 
   if (body.roamGoal && typeof body.roamGoal.x === 'number' && typeof body.roamGoal.y === 'number') {
     const nowIso = new Date().toISOString();
@@ -1096,7 +1177,32 @@ app.post('/api/robot/commands/:id/ack', (req, res) => {
           state.navDetail,
           'ok'
         );
+      } else if (cmd.type === 'find_hardware') {
+        const recoveryStatus = req.body?.recoveryStatus || 'fixed';
+        state.hardwareRecovery = {
+          status: recoveryStatus,
+          target: cmd.missing || [],
+          codes: cmd.codes || [],
+          message: message || 'Hardware check complete on Pi5',
+          updatedAt: new Date().toISOString(),
+        };
+        addLog(
+          'robot',
+          recoveryStatus === 'autofix_triggered' ? 'Auto-fix prompt opened' : 'Hardware check complete',
+          state.hardwareRecovery.message,
+          recoveryStatus === 'fixed' ? 'ok' : 'warn'
+        );
       }
+    } else if (cmd.type === 'find_hardware') {
+      const recoveryStatus = req.body?.recoveryStatus || 'error';
+      state.hardwareRecovery = {
+        status: recoveryStatus,
+        target: cmd.missing || [],
+        codes: cmd.codes || [],
+        message: message || 'Hardware discovery failed on Pi5',
+        updatedAt: new Date().toISOString(),
+      };
+      addLog('robot', 'Hardware recovery issue', state.hardwareRecovery.message, 'warn');
     } else {
       state.status = 'canceled';
       if (state.activeGoal && state.activeGoal.id === cmd.goalId) {
