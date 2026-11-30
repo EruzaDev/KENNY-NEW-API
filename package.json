@@ -1,0 +1,16 @@
+{
+  "name": "kenny-new-api",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Render-ready cloud sync API & goal relay for Kenny self-driving robot and Kenny-NEW-App",
+  "main": "server/index.js",
+  "scripts": {
+    "start": "node server/index.js",
+    "dev": "node server/index.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.21.2"
+  }
+}
