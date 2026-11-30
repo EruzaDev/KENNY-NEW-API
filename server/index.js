@@ -1,11 +1,14 @@
 import express from 'express';
 import cors from 'cors';
+import fs from 'node:fs';
+import path from 'node:path';
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3001;
 const API_TOKEN = (process.env.KENNY_API_TOKEN || '').trim();
 const ALLOW_SIMULATION = (process.env.ALLOW_SIMULATION || 'true').toLowerCase() !== 'false';
 const ROBOT_ONLINE_TTL_MS = Number(process.env.ROBOT_ONLINE_TTL_MS) || 15000;
+const MAP_CACHE_FILE = process.env.MAP_CACHE_FILE || path.resolve(process.cwd(), 'data', 'autosaved-map.json');
 
 app.use(cors());
 app.use(express.json({ limit: '15mb' }));
@@ -119,6 +122,38 @@ let state = {
   ],
   lastUpdatedAt: new Date().toISOString(),
 };
+
+function persistAutosavedMap() {
+  try {
+    fs.mkdirSync(path.dirname(MAP_CACHE_FILE), { recursive: true });
+    const tmp = `${MAP_CACHE_FILE}.tmp`;
+    fs.writeFileSync(
+      tmp,
+      JSON.stringify({ savedMap, waypoints: state.waypoints, savedAt: new Date().toISOString() }, null, 2)
+    );
+    fs.renameSync(tmp, MAP_CACHE_FILE);
+  } catch (err) {
+    console.warn('[Kenny Sync API] Failed to autosave map:', err?.message || err);
+  }
+}
+
+function loadAutosavedMap() {
+  try {
+    if (!fs.existsSync(MAP_CACHE_FILE)) return;
+    const raw = JSON.parse(fs.readFileSync(MAP_CACHE_FILE, 'utf8'));
+    if (raw?.savedMap && typeof raw.savedMap.widthMeters === 'number') {
+      savedMap = raw.savedMap;
+      if (Array.isArray(raw.waypoints) && raw.waypoints.length > 0) {
+        state.waypoints = raw.waypoints;
+      }
+      console.log(`[Kenny Sync API] Loaded autosaved map "${savedMap.name}" from ${MAP_CACHE_FILE}`);
+    }
+  } catch (err) {
+    console.warn('[Kenny Sync API] Could not load autosaved map:', err?.message || err);
+  }
+}
+
+loadAutosavedMap();
 
 function currentStatePayload() {
   return {
@@ -391,6 +426,7 @@ app.get('/api/health', (_req, res) => {
     robotConnected: isRobotConnected(),
     robotLastSeenAt: robotLastSeenMs ? new Date(robotLastSeenMs).toISOString() : null,
     mapId: savedMap.id,
+    needsMap: savedMap.coordinateFrame !== 'ros',
     connectedClients: clients.size,
     pendingCommands: pendingCommands.length,
     simulationMode: ALLOW_SIMULATION && !isRobotConnected(),
@@ -435,6 +471,7 @@ app.post('/api/map', (req, res) => {
     `Synced ${savedMap.name} (${savedMap.widthMeters.toFixed(1)}m × ${savedMap.heightMeters.toFixed(1)}m)`,
     'ok'
   );
+  persistAutosavedMap();
   broadcast('map', savedMap);
   broadcast('state', currentStatePayload());
   res.json(savedMap);
@@ -651,12 +688,14 @@ app.post('/api/robot/map', (req, res) => {
     'ok'
   );
 
+  persistAutosavedMap();
   broadcast('map', savedMap);
   broadcast('state', currentStatePayload());
 
   return res.json({
     ok: true,
     mapId: savedMap.id,
+    autosaved: true,
     commands: pendingCommands,
   });
 });
@@ -732,6 +771,8 @@ app.post('/api/robot/state', (req, res) => {
 
   return res.json({
     ok: true,
+    needsMap: savedMap.coordinateFrame !== 'ros',
+    mapId: savedMap.id,
     commands: pendingCommands,
   });
 });
