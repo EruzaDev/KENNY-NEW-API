@@ -82,11 +82,19 @@ let savedMap = {
 // Live Robot State, Command Queue & Sync Log
 // ============================================================================
 let robotLastSeenMs = 0;
+let lastBroadcastRobotConnected = false;
 let pendingCommands = [];
 let customDock = null;
 
 function isRobotConnected() {
   return robotLastSeenMs > 0 && Date.now() - robotLastSeenMs <= ROBOT_ONLINE_TTL_MS;
+}
+
+function markRobotSeen() {
+  const wasConnected = isRobotConnected();
+  robotLastSeenMs = Date.now();
+  lastBroadcastRobotConnected = true;
+  return wasConnected;
 }
 
 let state = {
@@ -164,9 +172,11 @@ function loadAutosavedMap() {
 loadAutosavedMap();
 
 function currentStatePayload() {
+  const connected = isRobotConnected();
   return {
     ...state,
-    robotConnected: isRobotConnected(),
+    online: connected,
+    robotConnected: connected,
   };
 }
 
@@ -425,19 +435,35 @@ setInterval(() => {
 }, 100);
 
 // ============================================================================
+// Robot Presence Watchdog (broadcasts immediately when KENNY goes offline)
+// ============================================================================
+setInterval(() => {
+  const connected = isRobotConnected();
+  if (lastBroadcastRobotConnected && !connected) {
+    lastBroadcastRobotConnected = false;
+    state.lastUpdatedAt = new Date().toISOString();
+    addLog('robot', 'KENNY Pi5 offline', 'Heartbeat timed out — robot appears powered off or disconnected', 'warn');
+    broadcast('state', currentStatePayload());
+  }
+}, 2000);
+
+// ============================================================================
 // REST API Endpoints (App <-> Render Cloud)
 // ============================================================================
 app.get('/api/health', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const connected = isRobotConnected();
   res.json({
     ok: true,
     robot: state.robotName,
-    robotConnected: isRobotConnected(),
+    robotConnected: connected,
     robotLastSeenAt: robotLastSeenMs ? new Date(robotLastSeenMs).toISOString() : null,
+    robotOnlineTtlMs: ROBOT_ONLINE_TTL_MS,
     mapId: savedMap.id,
     needsMap: savedMap.coordinateFrame !== 'ros',
     connectedClients: clients.size,
     pendingCommands: pendingCommands.length,
-    simulationMode: ALLOW_SIMULATION && !isRobotConnected(),
+    simulationMode: ALLOW_SIMULATION && !connected,
     authRequired: Boolean(API_TOKEN),
     timestamp: new Date().toISOString(),
   });
@@ -486,6 +512,7 @@ app.post('/api/map', (req, res) => {
 });
 
 app.get('/api/state', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
   res.json(currentStatePayload());
 });
 
@@ -661,10 +688,53 @@ app.delete('/api/waypoints/:id', (req, res) => {
 // ============================================================================
 // Robot Bridge Endpoints (Kenny Pi5 <-> Render Cloud)
 // ============================================================================
+app.post('/api/robot/heartbeat', (req, res) => {
+  const body = req.body || {};
+  const wasConnected = markRobotSeen();
+
+  if (body.robotName) state.robotName = String(body.robotName);
+  if (typeof body.battery === 'number') {
+    state.battery = Math.max(0, Math.min(100, Math.round(body.battery)));
+  }
+  if (typeof body.armed === 'boolean') state.armed = body.armed;
+
+  if (!wasConnected) {
+    state.lastUpdatedAt = new Date().toISOString();
+    addLog('robot', 'KENNY Pi5 online', 'Robot heartbeat received', 'ok');
+    broadcast('state', currentStatePayload());
+  }
+
+  return res.json({
+    ok: true,
+    robotConnected: true,
+    ttlMs: ROBOT_ONLINE_TTL_MS,
+    needsMap: savedMap.coordinateFrame !== 'ros',
+    mapId: savedMap.id,
+    commands: pendingCommands,
+  });
+});
+
+app.post('/api/robot/offline', (req, res) => {
+  const reason = typeof req.body?.reason === 'string' && req.body.reason.trim()
+    ? req.body.reason.trim()
+    : 'Robot shutting down';
+  const wasConnected = isRobotConnected();
+  robotLastSeenMs = 0;
+  lastBroadcastRobotConnected = false;
+  state.armed = false;
+  state.lastUpdatedAt = new Date().toISOString();
+
+  if (wasConnected) {
+    addLog('robot', 'KENNY Pi5 offline', reason, 'warn');
+  }
+  broadcast('state', currentStatePayload());
+
+  return res.json({ ok: true, robotConnected: false });
+});
+
 app.post('/api/robot/map', (req, res) => {
   const body = req.body || {};
-  const wasConnected = isRobotConnected();
-  robotLastSeenMs = Date.now();
+  const wasConnected = markRobotSeen();
 
   if (
     typeof body.widthMeters !== 'number' ||
@@ -741,8 +811,7 @@ app.post('/api/robot/map', (req, res) => {
 
 app.post('/api/robot/state', (req, res) => {
   const body = req.body || {};
-  const wasConnected = isRobotConnected();
-  robotLastSeenMs = Date.now();
+  const wasConnected = markRobotSeen();
 
   if (body.robotName) state.robotName = String(body.robotName);
   if (typeof body.battery === 'number') state.battery = Math.max(0, Math.min(100, Math.round(body.battery)));
@@ -817,12 +886,17 @@ app.post('/api/robot/state', (req, res) => {
 });
 
 app.get('/api/robot/commands', (_req, res) => {
-  robotLastSeenMs = Date.now();
+  const wasConnected = markRobotSeen();
+  if (!wasConnected) {
+    state.lastUpdatedAt = new Date().toISOString();
+    addLog('robot', 'KENNY Pi5 online', 'Command poller connected', 'ok');
+    broadcast('state', currentStatePayload());
+  }
   res.json({ ok: true, commands: pendingCommands });
 });
 
 app.post('/api/robot/commands/:id/ack', (req, res) => {
-  robotLastSeenMs = Date.now();
+  markRobotSeen();
   const { id } = req.params;
   const { ok = true, message = '' } = req.body || {};
   const cmd = pendingCommands.find((c) => c.id === id);
@@ -907,6 +981,8 @@ app.get('/', (_req, res) => {
       events: '/api/events',
       robotMap: '/api/robot/map',
       robotState: '/api/robot/state',
+      robotHeartbeat: '/api/robot/heartbeat',
+      robotOffline: '/api/robot/offline',
     },
   });
 });
