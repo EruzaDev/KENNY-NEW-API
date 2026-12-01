@@ -110,6 +110,8 @@ let state = {
   sensorHealth: {},
   hardwareFault: null,
   hardwareRecovery: null,
+  walkingPeople: [],
+  lanUrls: [],
   battery: 88,
   status: 'idle',
   pose: { x: 1.6, y: 7.8, yaw: 0 },
@@ -1046,6 +1048,25 @@ app.post('/api/robot/state', (req, res) => {
     };
   } else if (body.hardwareRecovery === null) {
     state.hardwareRecovery = null;
+  }
+  if (Array.isArray(body.walkingPeople)) {
+    state.walkingPeople = body.walkingPeople
+      .filter((p) => p && typeof p.x === 'number' && typeof p.y === 'number')
+      .slice(0, 20)
+      .map((p, idx) => ({
+        id: String(p.id || `person-${idx + 1}`),
+        x: Number(p.x.toFixed(3)),
+        y: Number(p.y.toFixed(3)),
+        vx: Number((p.vx || 0).toFixed(2)),
+        vy: Number((p.vy || 0).toFixed(2)),
+        speed: Number((p.speed || 0).toFixed(2)),
+        distance: Number((p.distance || 0).toFixed(2)),
+        width: Number((p.width || 0.3).toFixed(2)),
+        confidence: Number((p.confidence ?? 0.8).toFixed(2)),
+      }));
+  }
+  if (Array.isArray(body.lanUrls)) {
+    state.lanUrls = body.lanUrls.map((u) => String(u).trim()).filter(Boolean).slice(0, 8);
   }
 
   if (body.roamGoal && typeof body.roamGoal.x === 'number' && typeof body.roamGoal.y === 'number') {
