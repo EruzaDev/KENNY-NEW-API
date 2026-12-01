@@ -617,6 +617,63 @@ app.post('/api/map', (req, res) => {
   res.json(savedMap);
 });
 
+app.post('/api/map/reset', (_req, res) => {
+  const now = new Date().toISOString();
+  const realRobot = isRobotConnected();
+
+  savedMap = {
+    id: `kenny-slam-reset-${Date.now()}`,
+    name: 'Kenny SLAM Map',
+    resolution: 0.05,
+    widthMeters: 10,
+    heightMeters: 10,
+    origin: [-5, -5, 0],
+    coordinateFrame: 'ros',
+    imageDataUrl: null,
+    rooms: [],
+    walls: [],
+    wallSegments: [],
+    obstacles: [],
+    updatedAt: now,
+  };
+
+  state.activeGoal = null;
+  state.plannedPath = [];
+  state.walkingPeople = [];
+  state.roaming = false;
+  state.roamPausedForRequest = false;
+  state.status = 'idle';
+  state.navState = 'IDLE';
+  state.navDetail = realRobot
+    ? 'Resetting SLAM map on Kenny Pi5…'
+    : 'Map cleared — waiting for new SLAM scan';
+  state.remainingMeters = 0;
+  state.progress = 0;
+  state.lastUpdatedAt = now;
+
+  if (realRobot) {
+    enqueueRobotCommand({ type: 'reset_map' });
+  }
+
+  addLog(
+    'outbound',
+    'Map reset requested',
+    realRobot ? 'Clearing cached & live SLAM map on Kenny Pi5' : 'Cleared saved map locally',
+    'warn'
+  );
+  persistAutosavedMap();
+  const snap = currentStatePayload();
+  broadcast('map', savedMap);
+  broadcast('state', snap);
+  res.json({
+    ok: true,
+    dispatchedToRobot: realRobot,
+    map: savedMap,
+    state: snap,
+    message: state.navDetail,
+  });
+});
+
 app.get('/api/state', (_req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   res.json(currentStatePayload());
